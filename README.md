@@ -30,7 +30,7 @@ review-gate auto
 ```
 
 #### Option B: Manual Setup
-1. Change directory to your target project folder (e.g., `HanoAPI`):
+1. Change directory to your target project folder (e.g., `DemoProject`):
    ```bash
    cd /path/to/your/project
    ```
