@@ -4,13 +4,15 @@ An independent CLI tool that enables setting up an automated **cross-review gate
 
 ## Installation and Setup
 
-### 1. Global Installation
-
-You can symlink the `review-gate` executable into your personal or system binary directory to invoke it directly from any project directory.
-
+### 1. Download the Tool
+First, clone the repository to your local machine:
 ```bash
-# Clone the repository
 git clone git@github.com:huynguyenvietwork/Review-Gate-CLI-Tool.git
+```
+
+### 2. Global Installation (Symlink)
+Navigate to the cloned repository and symlink the `review-gate` executable to your binary path:
+```bash
 cd Review-Gate-CLI-Tool
 
 # Ensure the file has execution permissions
@@ -22,7 +24,7 @@ ln -sf "$(pwd)/review-gate" ~/.local/bin/review-gate
 
 *(Note: Make sure that `~/.local/bin` is added to your `$PATH` environment variable in your `.zshrc` or `.bashrc` file)*
 
-### 2. Using with a New Project
+### 3. Using with a New Project
 
 #### Option A: Fully Automated Run (Recommended)
 With a single command from the project root, the tool will automatically initialize configuration (if not present), scan for all modified files using Git (diff against `main` or uncommitted changes), configure the inclusions, and start the review loop immediately:
