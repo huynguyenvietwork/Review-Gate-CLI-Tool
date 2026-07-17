@@ -9,8 +9,9 @@ An independent CLI tool that enables setting up an automated **cross-review gate
 You can symlink the `review-gate` executable into your personal or system binary directory to invoke it directly from any project directory.
 
 ```bash
-# Navigate to the cloned repository directory
-cd review-gate
+# Clone the repository
+git clone git@github.com:huynguyenvietwork/Review-Gate-CLI-Tool.git
+cd Review-Gate-CLI-Tool
 
 # Ensure the file has execution permissions
 chmod +x review-gate
