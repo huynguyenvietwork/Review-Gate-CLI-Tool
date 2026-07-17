@@ -1,0 +1,13 @@
+{
+  "max_rounds": 8,
+  "probe_timeout_secs": 20,
+  "turn_timeout_secs": 180,
+  "include_globs": [
+    "README.md"
+  ],
+  "project_context": "Project context, technical specifications, and key guidelines...",
+  "review_lenses": [
+    "(a) Code Correctness & Logic flaws",
+    "(b) Security vulnerabilities & data exposure"
+  ]
+}

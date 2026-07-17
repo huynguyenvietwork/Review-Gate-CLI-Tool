@@ -1,0 +1,744 @@
+#!/usr/bin/env bash
+# review-gate — Automated cross-review gate between AIs (independent, reusable).
+set -euo pipefail
+
+# Resolve the actual path of the script to find the templates directory (supports symlinks)
+SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SOURCE" ]; do
+  DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+TOOL_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
+TEMPLATE_DIR="$TOOL_DIR/templates"
+
+# Locate the root of the project by searching upwards
+find_project_root() {
+  local dir
+  dir="$(pwd)"
+  while [ "$dir" != "/" ]; do
+    if [ -f "$dir/.review-gate.json" ] || [ -d "$dir/.git" ]; then
+      echo "$dir"
+      return 0
+    fi
+    dir="$(dirname "$dir")"
+  done
+  pwd
+}
+
+# Set ROOT directory dynamically based on the command
+ROOT=""
+if [ "${1:-}" = "init" ] || [ "${1:-}" = "auto" ]; then
+  ROOT="$(pwd)"
+else
+  ROOT="$(find_project_root)"
+fi
+
+cd "$ROOT"
+
+# Check if not initialized
+if [ "${1:-}" != "init" ] && [ "${1:-}" != "auto" ] && [ ! -f ".review-gate.json" ]; then
+  echo "gate: Error: .review-gate.json config not found at project root." >&2
+  echo "Run 'review-gate init' to initialize first." >&2
+  exit 1
+fi
+
+GATE_DIR=".review-gate"
+BUNDLE="$GATE_DIR/bundle.md"
+THREAD="$GATE_DIR/thread.md"
+PROTO="$GATE_DIR/REVIEW-PROTOCOL.md"
+FIXPLAN="$GATE_DIR/FIX-PLAN.md"
+CONFIG_FILE=".review-gate.json"
+
+die(){ echo "gate: $*" >&2; exit 1; }
+hash_bundle(){ shasum -a 256 "$BUNDLE" | awk '{print $1}'; }
+count_rounds(){ grep -cE "$ROUND_RE" "$THREAD" 2>/dev/null || true; }
+
+# Run command with timeout (bash 3.2, does NOT require 'timeout'/'gtimeout' binary) — uses perl alarm.
+run_bounded(){
+  local secs="$1"; shift
+  perl -e '
+    my $secs = shift @ARGV;
+    my $pid = fork();
+    if (!defined $pid) { exit 127; }
+    if ($pid == 0) { exec @ARGV or exit 127; }
+    local $SIG{ALRM} = sub { kill("TERM",$pid); sleep 1; kill("KILL",$pid); exit 124; };
+    alarm($secs);
+    waitpid($pid, 0);
+    exit($? >> 8);
+  ' "$secs" "$@"
+}
+
+# Resolve agy binary (PATH or ~/.local/bin/agy).
+resolve_agy_bin(){
+  if command -v agy >/dev/null 2>&1; then command -v agy
+  elif [ -x "$HOME/.local/bin/agy" ]; then echo "$HOME/.local/bin/agy"
+  else return 1; fi
+}
+
+# Determine which agents to run based on the mode.
+agents_for_mode(){
+  case "$1" in
+    claude+codex)     echo "claude codex" ;;
+    claude+agy)       echo "claude agy" ;;
+    claude+codex+agy) echo "claude codex agy" ;;
+    *)                echo "claude" ;;
+  esac
+}
+
+# Probe authentication with timeout: 0=ready, non-zero=not-ready (prints reason to stderr). DOES NOT consume review turns.
+probe_agent(){
+  local agent="$1" agy_bin out rc
+  case "$agent" in
+    claude)
+      command -v claude >/dev/null 2>&1 || { echo "claude: not found on PATH" >&2; return 1; }
+      run_bounded "$PROBE_TO" claude --version >/dev/null 2>&1 \
+        || { echo "claude: did not respond within ${PROBE_TO}s" >&2; return 1; }
+      ;;
+    agy)
+      agy_bin="$(resolve_agy_bin)" \
+        || { echo "agy: not found on PATH or \$HOME/.local/bin/agy" >&2; return 1; }
+      out="$(run_bounded "$PROBE_TO" "$agy_bin" agents 2>&1)"; rc=$?
+      if [ "$rc" -eq 124 ]; then
+        echo "agy: exceeded ${PROBE_TO}s calling 'agy agents' (not logged in via OAuth? network issue?) — run 'agy' to log in again" >&2
+        return 1
+      fi
+      if [ "$rc" -ne 0 ]; then
+        echo "agy: 'agy agents' error (rc=$rc) — might not be logged in: $(printf '%s' "$out" | head -1)" >&2
+        return 1
+      fi
+      ;;
+    codex)
+      command -v codex >/dev/null 2>&1 || { echo "codex: not installed (not found on PATH)" >&2; return 1; }
+      run_bounded "$PROBE_TO" codex --version >/dev/null 2>&1 \
+        || { echo "codex: did not respond within ${PROBE_TO}s" >&2; return 1; }
+      ;;
+    *) echo "probe_agent: unknown agent '$agent'" >&2; return 1 ;;
+  esac
+  return 0
+}
+
+# Run one agent turn with spinner + seconds counter (loading indicator) + hard timeout limit. Output -> global variable RUN_OUT.
+RUN_OUT=""
+run_agent_bounded(){
+  local label="$1" rn="$2" input="$3"; shift 3
+  local tmp start el rc frames i pid timedout=0
+  tmp="$(mktemp)"
+  printf '%s' "$input" | "$@" >"$tmp" 2>&1 &
+  pid=$!
+  start=$SECONDS; frames='|/-\'; i=0
+  while kill -0 "$pid" 2>/dev/null; do
+    el=$((SECONDS-start))
+    if [ "$el" -ge "$TURN_TO" ]; then
+      kill -TERM "$pid" 2>/dev/null || true; sleep 1; kill -KILL "$pid" 2>/dev/null || true
+      timedout=1; break
+    fi
+    if [ -t 2 ]; then
+      printf '\r  %s %s received, processing Round %s… (%ss)' \
+        "${frames:$((i%4)):1}" "$label" "$rn" "$el" >&2
+    fi
+    i=$((i+1)); sleep 1
+  done
+  if wait "$pid" 2>/dev/null; then rc=0; else rc=$?; fi
+  [ -t 2 ] && printf '\r\033[K' >&2 || true
+  RUN_OUT="$(cat "$tmp")"; rm -f "$tmp"
+  if [ "$timedout" -eq 1 ]; then
+    echo "gate: '$label' timed out after ${TURN_TO}s — maybe not logged in or slow network." >&2
+    return 124
+  fi
+  return "$rc"
+}
+
+read_json_val(){
+  local key="$1"
+  [ -f "$CONFIG_FILE" ] || die "Missing config file $CONFIG_FILE at project root!"
+  node -e "console.log(require('./$CONFIG_FILE')['$key'])" 2>/dev/null || \
+  python3 -c "import json; print(json.load(open('$CONFIG_FILE'))['$key'])" 2>/dev/null || \
+  die "Error: Could not parse .review-gate.json for key '$key'"
+}
+
+read_json_array_comma(){
+  local key="$1"
+  [ -f "$CONFIG_FILE" ] || die "Missing config file $CONFIG_FILE at project root!"
+  node -e "console.log(require('./$CONFIG_FILE')['$key'].join(','))" 2>/dev/null || \
+  python3 -c "import json; print(','.join(json.load(open('$CONFIG_FILE'))['$key']))" 2>/dev/null || \
+  die "Error: Could not parse array $key from .review-gate.json"
+}
+
+read_json_array_markdown(){
+  local key="$1"
+  [ -f "$CONFIG_FILE" ] || die "Missing config file $CONFIG_FILE at project root!"
+  node -e "console.log(require('./$CONFIG_FILE')['$key'].map(x => '- ' + x).join('\n'))" 2>/dev/null || \
+  python3 -c "import json; print('\n'.join(['- ' + x for x in json.load(open('$CONFIG_FILE'))['$key']]))" 2>/dev/null || \
+  die "Error: Could not parse array $key from .review-gate.json"
+}
+
+generate_protocol(){
+  local context lenses
+  context="$(read_json_val project_context)"
+  lenses="$(read_json_array_markdown review_lenses)"
+  
+  cat << EOF > "$PROTO"
+# REVIEW-PROTOCOL — Cross-review debate between different AI models via files
+
+You are **one of the AI reviewers** debating each other to finalize **a "what to fix" checklist** for a PR. The channel of communication is **files** (no direct chat): you read \`bundle.md\` (source code to review) + \`thread.md\` (debate history), then **append one turn** to the end of \`thread.md\`.
+
+## Your Identity
+- If you are **Claude** → \`agent:claude\` (role: *builder / explain*: defend the design but be honest).
+- If you are **Codex** → \`agent:codex\` (role: **skeptic**: default to doubt, look for bugs, demand proof).
+- If you are **Antigravity** (agy) → \`agent:agy\` (role: **skeptic**: default to doubt, look for bugs, demand proof).
+
+## Rules (all agents MUST follow)
+1. Read **ALL** of \`bundle.md\` + **entire** \`thread.md\`.
+2. Check the header line in \`thread.md\` (\`<!-- REVIEW-GATE ... turn:X ... -->\`). **Only write your turn if \`turn\` matches your identity.** Otherwise, STOP and write nothing.
+3. Append **exactly one block** in the format below to the **end** of \`thread.md\`. \`N\` = current maximum Round number + 1. \`bundle_sha256\` = copy the exact hash value from the header.
+4. Once written, update the header line: change \`turn:\` to the next agent and increment \`rounds:\` by 1.
+5. **DO NOT** modify the source code, BUNDLE, or previous turns.
+
+## Mandatory Format
+\`\`\`
+## Round <N> — agent:<claude|codex|agy> — verdict:<PASS|ISSUES> — bundle_sha256:<hash>
+
+### REBUTTAL
+- (Respond to EACH checklist item from the previous turn: agree/disagree + REASON. Write "N/A" for the first round.)
+
+### FINDINGS
+- <file>:<line> → what is broken → specific scenario (input → impact) → violated rules (if any) → how to fix
+
+### FIX-LIST
+- [ ] <items that MUST be fixed, merging agreed items from previous rounds + new items you found>
+\`\`\`
+End your response with the verdict in the header: **\`PASS\`** if you believe the FIX-LIST is complete and there is nothing to add/rebut; **\`ISSUES\`** if there are remaining concerns.
+(If the tool runs headless: at the very end of your response, output a single line: \`VERDICT: PASS\` or \`VERDICT: ISSUES\`.)
+
+## Project Context
+$context
+
+## Mandatory Multi-Lens Review (MUST analyze all, do not assume answers are provided)
+$lenses
+
+## Convergence = Finish
+When the **latest turns** (from **different agents**, sharing the current \`bundle_sha256\`) **both/all declare \`PASS\`** and have matching \`FIX-LIST\` items → consensus is reached: the FIX-LIST of the last turn is the final output.
+EOF
+}
+
+if [ "${1:-}" != "init" ] && [ "${1:-}" != "auto" ]; then
+  MAX_ROUNDS="$(read_json_val max_rounds || echo 8)"
+  INCLUDE="$(read_json_array_comma include_globs)"
+  PROBE_TO="$(read_json_val probe_timeout_secs 2>/dev/null || echo 20)"
+  case "$PROBE_TO" in ''|*[!0-9]*) PROBE_TO=20 ;; esac
+  TURN_TO="$(read_json_val turn_timeout_secs 2>/dev/null || echo 180)"
+  case "$TURN_TO" in ''|*[!0-9]*) TURN_TO=180 ;; esac
+else
+  MAX_ROUNDS=8
+  INCLUDE=""
+  PROBE_TO=20
+  TURN_TO=180
+fi
+ROUND_RE='^## Round '
+
+# Read configuration from the header line in thread.md
+get_header_val(){
+  local key="$1"
+  [ -f "$THREAD" ] || return 0
+  head -n 1 "$THREAD" | grep -oE "$key:[a-zA-Z0-9+_.-]+" | cut -d: -f2 || true
+}
+
+set_header(){ # status turn rounds mode
+  local h tmp; h="$(hash_bundle)"; tmp="$(mktemp)"
+  printf '<!-- REVIEW-GATE status:%s turn:%s bundle_sha256:%s rounds:%s mode:%s -->\n' "$1" "$2" "$h" "$3" "$4" >"$tmp"
+  tail -n +2 "$THREAD" >>"$tmp"
+  mv "$tmp" "$THREAD"
+}
+
+init_thread(){ # mode
+  local h mode; h="$(hash_bundle)"; mode="$1"
+  { printf '<!-- REVIEW-GATE status:open turn:claude bundle_sha256:%s rounds:0 mode:%s -->\n\n' "$h" "$mode"
+    printf '# Review thread — AI cross-review debate\n\n'
+    printf 'Automated review process following the Review Protocol. Source code and debate log are passed directly in the prompt.\n'
+    printf 'Mode: %s\n' "$mode"
+    printf 'First turn: `agent:claude`.\n'
+  } >"$THREAD"
+}
+
+cmd_auto(){
+  echo "gate: Setting up and starting automated cross-review..."
+  
+  # 1. Initialize if config does not exist
+  if [ ! -f ".review-gate.json" ]; then
+    cmd_init
+  fi
+  
+  # 2. Scan changed files from Git
+  local changed_files=""
+  if git rev-parse --git-dir >/dev/null 2>&1; then
+    local base_branch="main"
+    if git rev-parse --verify origin/main >/dev/null 2>&1; then
+      base_branch="origin/main"
+    elif git rev-parse --verify master >/dev/null 2>&1; then
+      base_branch="master"
+    fi
+    
+    # Files changed compared to base branch
+    local git_diff
+    git_diff=$(git diff --name-only "$base_branch..." 2>/dev/null || true)
+    
+    # Uncommitted files (staged + unstaged + untracked)
+    local git_status
+    git_status=$(git status --porcelain | awk '{print $2}' || true)
+    
+    changed_files=$(printf "%s\n%s" "$git_diff" "$git_status" | sort -u | grep -v '^$')
+  fi
+  
+  if [ -n "$changed_files" ]; then
+    echo "gate: Detected changed files from Git:"
+    echo "$changed_files" | sed 's/^/  - /'
+    
+    # Convert list of files to JSON array format
+    local files_json
+    files_json=$(printf "%s" "$changed_files" | \
+      node -e 'const fs = require("fs"); console.log(JSON.stringify(fs.readFileSync(0, "utf-8").trim().split("\n")));' 2>/dev/null || \
+      python3 -c 'import sys, json; print(json.dumps([line.strip() for line in sys.stdin if line.strip()]))' 2>/dev/null)
+    
+    # Update .review-gate.json
+    node -e "
+      const fs = require('fs');
+      const config = JSON.parse(fs.readFileSync('.review-gate.json', 'utf8'));
+      config.include_globs = $files_json;
+      fs.writeFileSync('.review-gate.json', JSON.stringify(config, null, 2));
+    " 2>/dev/null || \
+    python3 -c "
+import json, sys
+config = json.load(open('.review-gate.json'))
+config['include_globs'] = $files_json
+json.dump(config, open('.review-gate.json', 'w'), indent=2)
+" 2>/dev/null
+    echo "gate: Automatically updated 'include_globs' in .review-gate.json."
+  else
+    echo "gate: No changed files detected from Git. Using existing configuration."
+  fi
+  
+  # 3. Reload configurations
+  MAX_ROUNDS="$(read_json_val max_rounds || echo 8)"
+  INCLUDE="$(read_json_array_comma include_globs)"
+  PROBE_TO="$(read_json_val probe_timeout_secs 2>/dev/null || echo 20)"
+  case "$PROBE_TO" in ''|*[!0-9]*) PROBE_TO=20 ;; esac
+  TURN_TO="$(read_json_val turn_timeout_secs 2>/dev/null || echo 180)"
+  case "$TURN_TO" in ''|*[!0-9]*) TURN_TO=180 ;; esac
+  
+  cmd_kickoff
+}
+
+cmd_init(){
+  local project_root
+  project_root="$(pwd)"
+  
+  echo "gate: Initializing review-gate in $project_root..."
+  mkdir -p "$project_root/.review-gate"
+  
+  # Create config file if it does not exist
+  if [ ! -f "$project_root/.review-gate.json" ]; then
+    cp "$TEMPLATE_DIR/default-config.json" "$project_root/.review-gate.json"
+    echo "gate: Created sample config .review-gate.json"
+  else
+    echo "gate: Config file .review-gate.json already exists."
+  fi
+  
+  # Create setup guides if they do not exist
+  if [ ! -f "$project_root/.review-gate/README.md" ]; then
+    cp "$TEMPLATE_DIR/README.md" "$project_root/.review-gate/README.md"
+    echo "gate: Created file .review-gate/README.md"
+  fi
+  
+  if [ ! -f "$project_root/.review-gate/SETUP.md" ]; then
+    cp "$TEMPLATE_DIR/SETUP.md" "$project_root/.review-gate/SETUP.md"
+    echo "gate: Created file .review-gate/SETUP.md"
+  fi
+  
+  # Local Git exclude
+  if [ -d "$project_root/.git" ]; then
+    local exclude_file="$project_root/.git/info/exclude"
+    mkdir -p "$(dirname "$exclude_file")"
+    if [ -f "$exclude_file" ]; then
+      if ! grep -q "/.review-gate/" "$exclude_file"; then
+        echo "/.review-gate/" >> "$exclude_file"
+        echo "gate: Added /.review-gate/ to git exclude"
+      fi
+    else
+      echo "/.review-gate/" > "$exclude_file"
+      echo "gate: Created git exclude file and added /.review-gate/"
+    fi
+  fi
+  
+  echo "gate: Initialization successful! Customize .review-gate.json and run 'review-gate kickoff' to start."
+}
+
+cmd_bundle(){
+  mkdir -p "$GATE_DIR"
+  generate_protocol
+  command -v npx >/dev/null || die "npx (node) is required to run repomix"
+  echo "gate: generating bundle using repomix (review surface)…"
+  npx -y repomix@latest --style markdown --include "$INCLUDE" -o "$BUNDLE"
+  local h; h="$(hash_bundle)"
+  if [ ! -f "$THREAD" ] || ! head -1 "$THREAD" | grep -q "bundle_sha256:$h"; then
+    init_thread "claude+agy"
+    echo "gate: thread.md INITIALIZED (bundle changed) — hash ${h:0:12}…"
+  else
+    echo "gate: thread.md kept (hash matches ${h:0:12}…)"
+  fi
+  echo "gate: bundle=$BUNDLE sha256=$h"
+}
+
+# Normalize the FIX-LIST of a Round for comparison
+get_round_fixlist(){
+  local r="$1"
+  sed -n "/^## Round $r /,/^[#]/p" "$THREAD" | \
+    awk '
+      /^### FIX-LIST/{f=1; next}
+      f && /^[#]/{f=0}
+      f{print}
+    ' | \
+    sed -E 's/^[[:space:]]*-?[[:space:]]*(\[[ xX]\])?[[:space:]]*//g; s/[[:space:]]+$//g' | \
+    grep -v '^$' | \
+    sort
+}
+
+compare_fixlists(){
+  local r1="$1" r2="$2"
+  local f1 f2
+  f1="$(get_round_fixlist "$r1")"
+  f2="$(get_round_fixlist "$r2")"
+  if [ "$f1" = "$f2" ]; then return 0; else return 1; fi
+}
+
+compare_three_fixlists(){
+  local r1="$1" r2="$2" r3="$3"
+  if compare_fixlists "$r1" "$r2" && compare_fixlists "$r2" "$r3"; then return 0; else return 1; fi
+}
+
+write_fixplan(){
+  local start; start="$(grep -nE "$ROUND_RE" "$THREAD" | tail -1 | cut -d: -f1)"
+  { printf '# FIX-PLAN (consensus) — auto-generated when AI agents converge\n\n'
+    printf '> Checklist of "what to fix" agreed upon by all AI agents (FIX-LIST from the final turn).\n'
+    printf '> Score by comparing with `.review-gate/answer-key.md`.\n\n'
+    tail -n +"$start" "$THREAD" | awk '
+      /^### FIX-LIST/{f=1; next}
+      f && /^(### |## )/{f=0}
+      f{print}'
+  } >"$FIXPLAN"
+}
+
+write_round_to_thread(){
+  local rn="$1" agent="$2" hash="$3" content="$4"
+  local verdict
+  if printf '%s' "$content" | grep -qiE 'VERDICT:[[:space:]]*PASS'; then
+    verdict=PASS
+  else
+    verdict=ISSUES
+  fi
+  local body
+  body="$(printf '%s' "$content" | sed -E '/VERDICT:[[:space:]]*(PASS|ISSUES)/d')"
+  { printf '\n## Round %s — agent:%s — verdict:%s — bundle_sha256:%s\n\n' "$rn" "$agent" "$verdict" "$hash"
+    printf '%s\n' "$body"
+  } >>"$THREAD"
+  echo "gate: recorded Round $rn (agent:$agent, verdict:$verdict)."
+}
+
+run_claude_turn(){
+  local cur rn sys input
+  cur="$(hash_bundle)"; rn=$1
+  probe_agent claude || die "claude is not ready — aborting turn (see reason above)."
+  sys="You are agent:claude in the file-based cross-review process. Follow the Review Protocol (REVIEW-PROTOCOL), debate thread (THREAD), and source code (BUNDLE). Rebut the previous turn (if any), state FINDINGS, and provide the merged FIX-LIST. Role: builder/explain, be honest but defend design when appropriate; analyze all lenses in the protocol. RETURN EXACTLY 3 markdown sections in order: '### REBUTTAL', '### FINDINGS', '### FIX-LIST'. THE VERY LAST LINE must be exactly 'VERDICT: PASS' or 'VERDICT: ISSUES'. DO NOT print the '## Round' header, DO NOT print anything else. NOTE: DO NOT run search or file scanning tools (like find, grep, locate) outside the project directory. All necessary context and code are already provided in the prompt."
+  input="$(printf '===== REVIEW PROTOCOL =====\n%s\n\n===== DEBATE THREAD =====\n%s\n\n===== SOURCE CODE =====\n%s\n' \
+      "$(cat "$PROTO")" "$(cat "$THREAD")" "$(cat "$BUNDLE")")"
+  echo "gate: calling 'claude -p' (blind) for Round ${rn}… (max ${TURN_TO}s)" >&2
+  run_agent_bounded "claude" "$rn" "$input" claude -p "$sys" || true
+  if ! grep -q '### FIX-LIST' <<< "$RUN_OUT"; then
+    die "calling 'claude -p' failed:\n$RUN_OUT"
+  fi
+  write_round_to_thread "$rn" "claude" "$cur" "$RUN_OUT"
+}
+
+run_codex_turn(){
+  local cur rn sys input
+  cur="$(hash_bundle)"; rn=$1
+  probe_agent codex || die "codex is not ready — aborting turn (see reason above)."
+  sys="You are agent:codex in the file-based cross-review process. Role: skeptic, default to doubt, look for bugs, demand proof, and analyze all lenses in the protocol. Read the Review Protocol (REVIEW-PROTOCOL), debate thread (THREAD), and source code (BUNDLE). Rebut the previous turn (if any), state FINDINGS, and provide the merged FIX-LIST. RETURN EXACTLY 3 markdown sections in order: '### REBUTTAL', '### FINDINGS', '### FIX-LIST'. THE VERY LAST LINE must be exactly 'VERDICT: PASS' or 'VERDICT: ISSUES'. DO NOT print the '## Round' header, DO NOT print anything else. NOTE: DO NOT run search or file scanning tools (like find, grep, locate) outside the project directory. All necessary context and code are already provided in the prompt."
+  input="$(printf '===== REVIEW PROTOCOL =====\n%s\n\n===== DEBATE THREAD =====\n%s\n\n===== SOURCE CODE =====\n%s\n' \
+      "$(cat "$PROTO")" "$(cat "$THREAD")" "$(cat "$BUNDLE")")"
+  echo "gate: calling 'codex exec' (blind) for Round ${rn}… (max ${TURN_TO}s)" >&2
+  run_agent_bounded "codex" "$rn" "$input" codex exec --json "$sys" || true
+  if ! grep -q '### FIX-LIST' <<< "$RUN_OUT"; then
+    die "calling 'codex exec' failed:\n$RUN_OUT"
+  fi
+  write_round_to_thread "$rn" "codex" "$cur" "$RUN_OUT"
+}
+
+run_agy_turn(){
+  local cur rn sys input agy_bin agy_pt
+  cur="$(hash_bundle)"; rn=$1
+  agy_bin="$(resolve_agy_bin)" || die "Could not find agy command on PATH or \$HOME/.local/bin/agy"
+  probe_agent agy || die "agy is not ready — aborting turn (see reason above)."
+  # agy terminates early (print-timeout) slightly before watchdog to show a clean message.
+  agy_pt="$TURN_TO"; [ "$TURN_TO" -gt 20 ] && agy_pt=$((TURN_TO-10))
+  sys="You are agent:agy in the file-based cross-review process. Role: skeptic, default to doubt, look for bugs, demand proof, and analyze all lenses in the protocol. Read the Review Protocol (REVIEW-PROTOCOL), debate thread (THREAD), and source code (BUNDLE). Rebut the previous turn (if any), state FINDINGS, and provide the merged FIX-LIST. RETURN EXACTLY 3 markdown sections in order: '### REBUTTAL', '### FINDINGS', '### FIX-LIST'. THE VERY LAST LINE must be exactly 'VERDICT: PASS' or 'VERDICT: ISSUES'. DO NOT print the '## Round' header, DO NOT print anything else. NOTE: DO NOT run search or file scanning tools (like find, grep, locate) outside the project directory. All necessary context and code are already provided in the prompt."
+  input="$(printf '===== REVIEW PROTOCOL =====\n%s\n\n===== DEBATE THREAD =====\n%s\n\n===== SOURCE CODE =====\n%s\n' \
+      "$(cat "$PROTO")" "$(cat "$THREAD")" "$(cat "$BUNDLE")")"
+  echo "gate: calling 'agy --print' (blind) for Round ${rn}… (max ${TURN_TO}s)" >&2
+  run_agent_bounded "agy" "$rn" "$input" \
+    "$agy_bin" --dangerously-skip-permissions --print-timeout "${agy_pt}s" --print "$sys" || true
+  if ! grep -q '### FIX-LIST' <<< "$RUN_OUT"; then
+    die "calling '$agy_bin --print' failed:\n$RUN_OUT"
+  fi
+  write_round_to_thread "$rn" "agy" "$cur" "$RUN_OUT"
+}
+
+cmd_eval(){
+  [ -f "$THREAD" ] || die "no thread yet — run 'bundle' first"
+  local cur n mode status turn
+  cur="$(hash_bundle)"
+  n="$(count_rounds)"; n="${n:-0}"
+  status="$(get_header_val status)"; status="${status:-open}"
+  mode="$(get_header_val mode)"; mode="${mode:-claude+agy}"
+  
+  turn=claude
+  if [ "$n" -ge 1 ]; then
+    local last_agent
+    last_agent="$(grep -E "$ROUND_RE" "$THREAD" | tail -1 | sed -E 's/.*agent:([^ ]+).*/\1/')"
+    if [ "$mode" = "claude+codex" ]; then
+      if [ "$last_agent" = "claude" ]; then turn=codex; else turn=claude; fi
+    elif [ "$mode" = "claude+agy" ]; then
+      if [ "$last_agent" = "claude" ]; then turn=agy; else turn=claude; fi
+    elif [ "$mode" = "claude+codex+agy" ]; then
+      if [ "$last_agent" = "claude" ]; then turn=codex;
+      elif [ "$last_agent" = "codex" ]; then turn=agy;
+      else turn=claude; fi
+    fi
+  fi
+  
+  if [ "$mode" = "claude+codex+agy" ]; then
+    if [ "$n" -ge 3 ]; then
+      local r1=$((n-2)) r2=$((n-1)) r3=$n
+      local h1 h2 h3 v1 v2 v3 a1 a2 a3
+      h1="$(grep -E "$ROUND_RE" "$THREAD" | tail -3 | head -1 | sed -E 's/.*bundle_sha256:([^ ]+).*/\1/')"
+      h2="$(grep -E "$ROUND_RE" "$THREAD" | tail -2 | head -1 | sed -E 's/.*bundle_sha256:([^ ]+).*/\1/')"
+      h3="$(grep -E "$ROUND_RE" "$THREAD" | tail -1 | sed -E 's/.*bundle_sha256:([^ ]+).*/\1/')"
+      v1="$(grep -E "$ROUND_RE" "$THREAD" | tail -3 | head -1 | sed -E 's/.*verdict:([^ ]+).*/\1/')"
+      v2="$(grep -E "$ROUND_RE" "$THREAD" | tail -2 | head -1 | sed -E 's/.*verdict:([^ ]+).*/\1/')"
+      v3="$(grep -E "$ROUND_RE" "$THREAD" | tail -1 | sed -E 's/.*verdict:([^ ]+).*/\1/')"
+      a1="$(grep -E "$ROUND_RE" "$THREAD" | tail -3 | head -1 | sed -E 's/.*agent:([^ ]+).*/\1/')"
+      a2="$(grep -E "$ROUND_RE" "$THREAD" | tail -2 | head -1 | sed -E 's/.*agent:([^ ]+).*/\1/')"
+      a3="$(grep -E "$ROUND_RE" "$THREAD" | tail -1 | sed -E 's/.*agent:([^ ]+).*/\1/')"
+      if [ "$v1" = PASS ] && [ "$v2" = PASS ] && [ "$v3" = PASS ] \
+          && [ "$h1" = "$cur" ] && [ "$h2" = "$cur" ] && [ "$h3" = "$cur" ] \
+          && [ "$a1" != "$a2" ] && [ "$a2" != "$a3" ] && [ "$a1" != "$a3" ] \
+          && compare_three_fixlists "$r1" "$r2" "$r3"; then
+        status=converged
+      fi
+    fi
+  else
+    if [ "$n" -ge 2 ]; then
+      local r1=$((n-1)) r2=$n
+      local h1 h2 v1 v2 a1 a2
+      h1="$(grep -E "$ROUND_RE" "$THREAD" | tail -2 | head -1 | sed -E 's/.*bundle_sha256:([^ ]+).*/\1/')"
+      h2="$(grep -E "$ROUND_RE" "$THREAD" | tail -1 | sed -E 's/.*bundle_sha256:([^ ]+).*/\1/')"
+      v1="$(grep -E "$ROUND_RE" "$THREAD" | tail -2 | head -1 | sed -E 's/.*verdict:([^ ]+).*/\1/')"
+      v2="$(grep -E "$ROUND_RE" "$THREAD" | tail -1 | sed -E 's/.*verdict:([^ ]+).*/\1/')"
+      a1="$(grep -E "$ROUND_RE" "$THREAD" | tail -2 | head -1 | sed -E 's/.*agent:([^ ]+).*/\1/')"
+      a2="$(grep -E "$ROUND_RE" "$THREAD" | tail -1 | sed -E 's/.*agent:([^ ]+).*/\1/')"
+      if [ "$v1" = PASS ] && [ "$v2" = PASS ] \
+          && [ "$h1" = "$cur" ] && [ "$h2" = "$cur" ] \
+          && [ "$a1" != "$a2" ] \
+          && compare_fixlists "$r1" "$r2"; then
+        status=converged
+      fi
+    fi
+  fi
+  
+  if [ "$status" != converged ] && [ "$n" -ge "$MAX_ROUNDS" ]; then status=maxed; fi
+  set_header "$status" "$turn" "$n" "$mode"
+  if [ "$status" = converged ]; then
+    write_fixplan
+    echo "gate: CONVERGED ✅ (all agents declared PASS and agreed on FIX-LIST) → $FIXPLAN"
+  else
+    echo "gate: status=$status turn=$turn rounds=$n mode=$mode"
+    if [ "$status" = "maxed" ]; then
+      echo "gate: reached MAX_ROUNDS=$MAX_ROUNDS — still debating, check thread.md."
+    fi
+  fi
+}
+
+cmd_status(){
+  [ -f "$THREAD" ] || die "no thread yet — run 'bundle' first"
+  echo "--- header ---"; head -1 "$THREAD"
+  echo "--- recent turns ---"
+  grep -E "$ROUND_RE" "$THREAD" | tail -3 || echo "(no turns yet)"
+}
+
+# Perform readiness checks (auth, timeout) for all agents in the selected mode.
+cmd_preflight(){
+  local mode="${1:-}"
+  if [ -z "$mode" ]; then mode="$(get_header_val mode)"; mode="${mode:-claude+agy}"; fi
+  echo "Preflight — testing AI agents readiness (timeout ${PROBE_TO}s/agent, mode=$mode)"
+  local a reason fail=0
+  for a in $(agents_for_mode "$mode"); do
+    if reason="$(probe_agent "$a" 2>&1 >/dev/null)"; then
+      printf '  %-7s ✓ ready\n' "$a"
+    else
+      printf '  %-7s ✗ %s\n' "$a" "$reason"
+      fail=1
+    fi
+  done
+  if [ "$fail" -ne 0 ]; then
+    die "Preflight failed — some agents are not ready (see above). Fix issues and retry, or run with SKIP_PREFLIGHT=1 to skip."
+  fi
+  echo "Preflight: all agents for mode '$mode' are ready ✅"
+}
+
+cmd_loop(){
+  local cur status turn mode n rn
+  while true; do
+    [ -f "$THREAD" ] || die "no thread yet — run 'bundle' first"
+    status="$(get_header_val status)"; status="${status:-open}"
+    turn="$(get_header_val turn)"; turn="${turn:-claude}"
+    mode="$(get_header_val mode)"; mode="${mode:-claude+agy}"
+    n="$(count_rounds)"; n="${n:-0}"
+    rn=$((n+1))
+    
+    if [ "$status" = "converged" ]; then
+      echo "gate: Finished. Status: CONVERGED ✅"
+      break
+    elif [ "$status" = "maxed" ]; then
+      echo "gate: Finished. Status: REACHED MAX ROUNDS ⚠️"
+      break
+    fi
+    
+    echo "gate: Running Round $rn -> agent:$turn"
+    if [ "$turn" = "claude" ]; then
+      run_claude_turn "$rn"
+    elif [ "$turn" = "codex" ]; then
+      run_codex_turn "$rn"
+    elif [ "$turn" = "agy" ]; then
+      run_agy_turn "$rn"
+    else
+      die "Unknown agent: $turn"
+    fi
+    cmd_eval
+  done
+}
+
+cmd_kickoff(){
+  cmd_bundle
+  local n mode
+  n="$(count_rounds)"; n="${n:-0}"
+  if [ "$n" -eq 0 ]; then
+    # Check CLIs availability
+    local has_claude=0 has_codex=0 has_agy=0
+    command -v claude >/dev/null && has_claude=1 || true
+    command -v codex >/dev/null && has_codex=1 || true
+    if command -v agy >/dev/null || [ -f "$HOME/.local/bin/agy" ]; then
+      has_agy=1
+    fi
+
+    # Create installation status labels
+    local lbl_claude="" lbl_codex="" lbl_agy=""
+    [ "$has_claude" -eq 0 ] && lbl_claude=" (not installed)"
+    [ "$has_codex" -eq 0 ] && lbl_codex=" (not installed)"
+    [ "$has_agy" -eq 0 ] && lbl_agy=" (not installed)"
+
+    echo "=================================================="
+    echo "Select AI cross-review mode (AI agents):"
+    echo "1) Claude${lbl_claude} + Codex${lbl_codex}"
+    echo "2) Claude${lbl_claude} + Antigravity (agy)${lbl_agy}"
+    echo "3) Claude${lbl_claude} + Codex${lbl_codex} + Antigravity (agy)${lbl_agy}"
+    echo "=================================================="
+    printf "Enter your choice (1-3): "
+    local opt
+    read -r opt
+    case "$opt" in
+      1)
+        if [ "$has_claude" -eq 0 ] || [ "$has_codex" -eq 0 ]; then
+          die "Error: Option 1 requires both CLIs but some are missing:${lbl_claude}${lbl_codex}"
+        fi
+        mode="claude+codex"
+        ;;
+      2)
+        if [ "$has_claude" -eq 0 ] || [ "$has_agy" -eq 0 ]; then
+          die "Error: Option 2 requires both CLIs but some are missing:${lbl_claude}${lbl_agy}"
+        fi
+        mode="claude+agy"
+        ;;
+      3)
+        if [ "$has_claude" -eq 0 ] || [ "$has_codex" -eq 0 ] || [ "$has_agy" -eq 0 ]; then
+          die "Error: Option 3 requires all three CLIs but some are missing:${lbl_claude}${lbl_codex}${lbl_agy}"
+        fi
+        mode="claude+codex+agy"
+        ;;
+      *)
+        if [ "$has_claude" -eq 1 ] && [ "$has_agy" -eq 1 ]; then
+          echo "Invalid choice, defaulting to Claude + Antigravity (agy)"
+          mode="claude+agy"
+        else
+          die "Invalid choice and the environment is missing default CLIs."
+        fi
+        ;;
+    esac
+    echo "gate: Mode selected: $mode"
+    init_thread "$mode"
+  fi
+  if [ "${SKIP_PREFLIGHT:-0}" != "1" ]; then
+    local pfmode; pfmode="$(get_header_val mode)"; pfmode="${pfmode:-claude+agy}"
+    cmd_preflight "$pfmode"
+  fi
+  cmd_loop
+}
+
+cmd_claude_turn(){
+  local n rn; n="$(count_rounds)"; n="${n:-0}"; rn=$((n+1))
+  run_claude_turn "$rn"
+  cmd_eval
+}
+
+cmd_codex_turn(){
+  local n rn; n="$(count_rounds)"; n="${n:-0}"; rn=$((n+1))
+  run_codex_turn "$rn"
+  cmd_eval
+}
+
+cmd_agy_turn(){
+  local n rn; n="$(count_rounds)"; n="${n:-0}"; rn=$((n+1))
+  run_agy_turn "$rn"
+  cmd_eval
+}
+
+cmd_watch(){
+  [ -f "$THREAD" ] || die "no thread yet — run 'bundle' first"
+  local base n la
+  base="$(count_rounds)"; base="${base:-0}"
+  echo "gate: watch — waiting for other AI to record their turn (current: $base turns, polling 15s)…"
+  while true; do
+    sleep 15
+    n="$(count_rounds)"; n="${n:-0}"
+    if [ "$n" -gt "$base" ]; then
+      la="$(grep -E "$ROUND_RE" "$THREAD" | tail -1 | sed -E 's/.*agent:([^ ]+).*/\1/')"
+      if [ "$la" != claude ]; then echo "gate: other AI replied (round $n) → Claude's turn."; exit 0; fi
+      base="$n"
+    fi
+  done
+}
+
+case "$1" in
+  auto)         cmd_auto ;;
+  init)         cmd_init ;;
+  bundle)       cmd_bundle ;;
+  kickoff)      cmd_kickoff ;;
+  loop)         cmd_loop ;;
+  claude-turn)  cmd_claude_turn ;;
+  codex-turn)   cmd_codex_turn ;;
+  agy-turn)     cmd_agy_turn ;;
+  eval)         cmd_eval ;;
+  status)       cmd_status ;;
+  preflight)    cmd_preflight "${2:-}" ;;
+  watch)        cmd_watch ;;
+  *) echo "Usage: review-gate {auto|init|bundle|kickoff|loop|claude-turn|codex-turn|agy-turn|eval|status|preflight|watch}"; exit 2 ;;
+esac
